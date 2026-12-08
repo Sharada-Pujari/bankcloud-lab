@@ -36,7 +36,7 @@ Other useful prompts:
 - **Human controls:** Drafts expire after 30 minutes. Submission and review are ordinary server endpoints that the assistant cannot call. They recheck policy, evidence, and role permissions. The same draft can only create one request, including under concurrent retries. Decisions and their audit records are saved in one SQLite transaction.
 - **Audit:** The UI shows the latest in-session tool trace without saving chat messages. The database records draft, submission, and review events. This is a local audit history, not a tamper-proof compliance archive.
 
-The public demo identities are intentional for local practice; they are not production authentication. Keep the app on loopback. A real bank deployment would need real identity and access controls, trusted operational integrations, and externally managed audit retention.
+The selectable demo identities are intentional; they are not production authentication. Local mode stays on loopback. Hosted mode isolates each visitor's synthetic data and keeps the same role-switching walkthrough. A real bank deployment would need real identity and access controls, trusted operational integrations, and externally managed audit retention.
 
 ## Optional NVIDIA NIM
 
@@ -62,12 +62,22 @@ docker compose up --build
 
 The container exposes [localhost:4178](http://localhost:4178) on loopback and uses a named data volume. Stop the Python instance first, or set `$env:BANKCLOUD_PORT = '4180'` before running Compose. Compose runs offline. `docker compose down` stops it without removing the volume.
 
+## Deploy the portfolio demo on Render
+
+1. Sign in to your personal [Render dashboard](https://dashboard.render.com/) and link your personal GitHub account. If granting GitHub access to private repositories, grant access only to this repository.
+2. Choose **New → Blueprint**, select this repository and its `main` branch, then deploy `render.yaml`. The Blueprint provisions one free Docker web service and uses `/api/health` as its health check. It requires no API keys.
+3. Open the service's assigned HTTPS URL. Sign in as Maya, submit a Payments API draft, and switch to Noor to verify review. Open the URL in a private browser window to verify the first window's requests are not visible there.
+
+Render's `RENDER_EXTERNAL_URL` and `PORT` configure hosted mode. On another host, set `BANKCLOUD_PUBLIC_ORIGIN` to the exact public HTTPS origin and `PORT` to the upstream port, and terminate TLS at the hosting proxy. Without a configured origin the application stays in its original localhost mode.
+
+Hosted workspaces use temporary SQLite databases and HTTPS-only cookies. Records are browser-scoped, expire, and do not survive a service restart, redeploy, or free-tier spin-down. Local data is not uploaded; each hosted workspace starts with the synthetic seed records. Do not enter real information. See [Render's free-tier limits](https://render.com/docs/free).
+
 ## Verify
 
 ```powershell
 python -m unittest discover -s tests -v
 ```
 
-The suite uses real HTTP and temporary SQLite databases. It exercises approval, rejection, ownership, replay and concurrent submission, unsupported writes, stale evidence, failed telemetry, session isolation, persistence, and the NIM adapter contract with a fake provider. It does not require credentials or contact NIM.
+The suite uses real HTTP and temporary SQLite databases. It exercises approval, rejection, ownership, replay and concurrent submission, unsupported writes, stale evidence, failed telemetry, local persistence, HTTPS-origin checks, hosted visitor isolation, and the NIM adapter contract with a fake provider. It does not require credentials or contact NIM.
 
 Portfolio description: “Built a local simulation of a bank cloud change desk. The assistant gathers evidence and prepares a draft; role-checked APIs handle human submission and independent review, with retry-safe writes and an audit history.”

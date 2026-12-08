@@ -1,0 +1,7 @@
+services:
+  - type: web
+    name: meridian-bankcloud-lab
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
