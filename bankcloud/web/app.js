@@ -433,6 +433,7 @@ async function boot() {
     state.mode = session.mode;
     state.identities = session.identities;
     $("planner-text").textContent = state.mode === "nim" ? "NVIDIA NIM planner" : "Offline planner";
+    $("hosted-demo-note").hidden = !session.hosted;
     renderIdentities();
     setActor(session.actor);
     if (session.actor?.role === "reviewer") activate("queue");

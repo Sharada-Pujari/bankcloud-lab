@@ -9,21 +9,17 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from bankcloud.__main__ import LabServer
+from bankcloud.__main__ import LabServer, parse_public_origin
 from bankcloud.agent import Agent, Goal
 from bankcloud.catalog import SERVICES
+from bankcloud.hosting import VisitorWorkspaces
 from bankcloud.model import NimSelector
 from bankcloud.store import ACTORS, DRAFT_TTL, Store
 
 
-class LabTests(unittest.TestCase):
-    def setUp(self):
-        self.folder = tempfile.TemporaryDirectory()
-        self.addCleanup(self.folder.cleanup)
-        self.db = Path(self.folder.name) / "test.sqlite3"
-        self.store = Store(self.db)
-        self.agent = Agent(self.store)
-        self.server = LabServer(("127.0.0.1", 0), self.store, self.agent)
+class ServerTestCase(unittest.TestCase):
+    def serve(self, server):
+        self.server = server
         self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": .025}, daemon=True)
         self.thread.start()
         self.addCleanup(self.stop_server)
@@ -52,6 +48,16 @@ class LabTests(unittest.TestCase):
             return response.status, payload, response.headers
         finally:
             connection.close()
+
+
+class LabTests(ServerTestCase):
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        self.db = Path(self.folder.name) / "test.sqlite3"
+        self.store = Store(self.db)
+        self.agent = Agent(self.store)
+        self.serve(LabServer(("127.0.0.1", 0), self.store, self.agent))
 
     def login(self, name="maya", old_cookie=None):
         status, _, headers = self.request("POST", "/api/session", old_cookie, {"actor": name})
@@ -268,6 +274,87 @@ class LabTests(unittest.TestCase):
         self.assertEqual(self.request("POST", "/api/logout", maya, {}, headers={"Origin": "https://example.test"})[0], 403)
         self.assertEqual(self.request("POST", "/api/logout", maya, {}, headers={"Content-Type": "text/plain"})[0], 415)
         self.assertEqual(self.request("GET", "/", headers={"Host": "example.test"})[0], 403)
+
+
+class HostedTests(ServerTestCase):
+    origin = "https://bankcloud.example"
+
+    def setUp(self):
+        self.now = 0
+        self.visitors = self.enterContext(VisitorWorkspaces(capacity=2, idle_ttl=50, clock=lambda: self.now))
+        self.serve(LabServer(("127.0.0.1", 0), None, Agent(None), public_origin=self.origin,
+                             visitors=self.visitors))
+
+    def hosted(self, method, path, cookie=None, data=None, extra=None):
+        headers = {"Host": "bankcloud.example"}
+        if method == "POST":
+            headers["Origin"] = self.origin
+        headers.update(extra or {})
+        return self.request(method, path, cookie, data, headers)
+
+    def login(self, identity, cookie=None):
+        status, _, headers = self.hosted("POST", "/api/session", cookie, {"actor": identity})
+        self.assertEqual(status, 200)
+        values = headers.get_all("Set-Cookie")
+        for value in values:
+            self.assertTrue(value.startswith("__Host-"))
+            self.assertIn("HttpOnly; SameSite=Strict; Secure", value)
+        jar = dict(pair.split("=", 1) for pair in cookie.split("; ") if pair) if cookie else {}
+        jar.update(value.split(";", 1)[0].split("=", 1) for value in values)
+        return "; ".join(f"{key}={value}" for key, value in jar.items())
+
+    def test_browser_isolation_and_in_browser_role_switch(self):
+        visitor_a = self.login("maya")
+        _, reply, _ = self.hosted("POST", "/api/assistant", visitor_a,
+                                  {"message": "Prepare a production change for Payments API."})
+        draft = reply["draft"]
+        submit_path = f'/api/drafts/{draft["id"]}/submit'
+        visitor_b = self.login("maya")
+        self.assertEqual(self.hosted("POST", submit_path, visitor_b, {})[0], 404)
+        status, payload, _ = self.hosted("POST", submit_path, visitor_a, {})
+        self.assertEqual(status, 200)
+        change = payload["change"]["id"]
+        reviewer_b = self.login("noor", visitor_b)
+        self.assertEqual(self.hosted("GET", f"/api/changes/{change}", reviewer_b)[0], 404)
+        self.assertNotIn(change, str(self.hosted("GET", "/api/workspace", reviewer_b)[1]["audit"]))
+        reviewer_a = self.login("noor", visitor_a)
+        self.assertEqual(self.hosted("GET", "/api/workspace", visitor_a)[0], 401)
+        status, payload, _ = self.hosted("POST", f"/api/changes/{change}/decision", reviewer_a,
+                                         {"outcome": "approved"})
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["change"]["reviewer"], "Noor Silva")
+        self.assertEqual(self.hosted("GET", f"/api/changes/{change}", reviewer_b)[0], 404)
+
+    def test_hosted_origin_and_no_allocation_before_valid_login(self):
+        self.assertEqual(self.hosted("GET", "/api/health")[0], 200)
+        self.assertEqual(self.hosted("GET", "/")[0], 200)
+        status, session, _ = self.hosted("GET", "/api/session")
+        self.assertEqual(status, 200)
+        self.assertTrue(session["hosted"])
+        self.assertIsNone(session["actor"])
+        self.assertEqual(self.hosted("GET", "/", extra={"Host": "untrusted.example"})[0], 403)
+        for origin in ("", "http://bankcloud.example", "https://untrusted.example"):
+            self.assertEqual(self.hosted("POST", "/api/session", data={"actor": "maya"},
+                                         extra={"Origin": origin})[0], 403)
+        self.assertEqual(self.hosted("POST", "/api/session", data={"actor": "unknown"})[0], 400)
+        self.assertEqual(self.visitors.workspaces, {})
+
+    def test_expired_workspaces_are_removed_and_capacity_is_bounded(self):
+        old = self.login("maya")
+        self.now = 20
+        current = self.login("liam")
+        self.assertEqual(self.hosted("POST", "/api/session", data={"actor": "maya"})[0], 503)
+        self.now = 51
+        self.assertEqual(self.hosted("GET", "/api/workspace", old)[0], 401)
+        self.assertEqual(self.hosted("GET", "/api/workspace", current)[0], 200)
+        self.login("maya")
+        self.assertEqual(len(self.visitors.workspaces), 2)
+
+    def test_https_origin_normalization(self):
+        self.assertEqual(parse_public_origin("https://BankCloud.example:443/"), self.origin)
+        for url in ("http://bankcloud.example", "https://bankcloud.example/a", "https://user@bankcloud.example"):
+            with self.assertRaises(ValueError):
+                parse_public_origin(url)
 
 
 class NimContractTests(unittest.TestCase):
