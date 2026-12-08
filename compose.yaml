@@ -1,0 +1,15 @@
+services:
+  bankcloud:
+    build: .
+    ports:
+      - "127.0.0.1:${BANKCLOUD_PORT:-4178}:4178"
+    volumes:
+      - bankcloud-data:/app/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4178/api/health', timeout=2).close()"]
+      interval: 15s
+      timeout: 4s
+      retries: 3
+
+volumes:
+  bankcloud-data:
